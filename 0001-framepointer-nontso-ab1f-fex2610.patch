@@ -1,0 +1,67 @@
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 938377f32..faa0565d2 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -600,6 +600,15 @@
+           "Only affects REP MOVS and REP STOS instructions"
+         ]
+       },
++      "FramePointerNonTSO": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "Treats RBP-based memory accesses like RSP-based ones (no TSO atomics).",
++          "Assumes frame-pointer slots are thread-private; unsafe if code uses RBP as a general pointer to shared data."
++        ]
++      },
+       "HalfBarrierTSOEnabled": {
+         "Type": "bool",
+         "Default": "true",
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 9f427da20..fcd6e66e1 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -357,6 +357,7 @@ public:
+     FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
+     FEX_CONFIG_OPT(VectorTSOEnabled, VECTORTSOENABLED);
+     FEX_CONFIG_OPT(MemcpySetTSOEnabled, MEMCPYSETTSOENABLED);
++    FEX_CONFIG_OPT(FramePointerNonTSO, FRAMEPOINTERNONTSO);
+     FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
+     FEX_CONFIG_OPT(MaxInstPerBlock, MAXINST);
+     FEX_CONFIG_OPT(RootFSPath, ROOTFS);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 8dc605ca7..6140ab6c0 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -4653,6 +4653,7 @@ OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore
+   : IREmitter {ctx->OpDispatcherAllocator, ctx->HostFeatures.SupportsTSOImm9 != 0}
+   , CTX {ctx}
+   , Thread {Thread} {
++  FramePointerNonTSO = CTX->Config.FramePointerNonTSO();
+   if (CTX->HostFeatures.SupportsAVX && CTX->HostFeatures.SupportsSVE256) {
+     SaveAVXStateFunc = &OpDispatchBuilder::SaveAVXState;
+     RestoreAVXStateFunc = &OpDispatchBuilder::RestoreAVXState;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 71766e010..87949fb92 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1569,8 +1569,8 @@ private:
+   }
+ 
+   [[nodiscard]]
+-  static bool IsNonTSOReg(MemoryAccessType Access, uint8_t Reg) {
+-    return Access == MemoryAccessType::DEFAULT && Reg == X86State::REG_RSP;
++  bool IsNonTSOReg(MemoryAccessType Access, uint8_t Reg) const {
++    return Access == MemoryAccessType::DEFAULT && (Reg == X86State::REG_RSP || (Reg == X86State::REG_RBP && FramePointerNonTSO));
+   }
+ 
+   AddressMode DecodeAddress(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, MemoryAccessType AccessType, bool IsLoad);
+@@ -2478,6 +2478,7 @@ private:
+   // XCHG ops that would patch code are replaced with a hook that performs the write and manually invalidates
+   // the target address.
+   bool IsMonoBackpatcherBlock {false};
++  bool FramePointerNonTSO {false};
+   IROp_IRHeader* CurrentHeader {};
+ 
+   [[nodiscard]]

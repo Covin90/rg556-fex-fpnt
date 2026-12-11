@@ -1,5 +1,5 @@
 # FPNT build of Valve's FEX for 32-bit (wow64) games.
-# Input: the FEX commit Valve ships (version string FEX-YYMM-N-g<hash>; short or full hash).
+# Input: the FEX commit Valve ships (version string FEX-YYMM-N-g<hash>, or the Proton repo's FEX submodule; full or short hash).
 # Builds libwow64fex.dll (llvm-mingw, aarch64-w64-mingw32) + the paired unix libwow64fex.so (aarch64 Linux)
 # from FEX-Emu/FEX at that commit + 0001-framepointer-nontso-ab1f.patch + DiskCache FormatVersion
 # N -> 30000+N (so FPNT code never mixes with stock cache entries). Publishes release fex-fpnt-<hash7> with
@@ -44,7 +44,13 @@ jobs:
           git checkout -q ${{ steps.h.outputs.full }}
           git submodule update --init --depth 1 --jobs 8 $(git config -f .gitmodules --get-regexp 'submodule\..*\.path' \
             | awk '{print $2}' | grep -v -e tests-bins -e Catch2)
-          git apply --exclude=FEXCore/Source/Interface/Core/DiskCache.h ../rg556/0001-framepointer-nontso-ab1f.patch
+          # base patch (FEX-2611+) first, then per-release variants (e.g. -fex2610 for Proton 11.0)
+          ok=
+          for p in ../rg556/0001-framepointer-nontso-ab1f.patch ../rg556/0001-framepointer-nontso-ab1f-*.patch; do
+            x="--exclude=FEXCore/Source/Interface/Core/DiskCache.h"
+            if git apply --check $x "$p" 2>/dev/null; then git apply $x "$p"; echo "applied $p"; ok=1; break; fi
+          done
+          [ -n "$ok" ] || { echo "no patch variant applies"; exit 1; }
           f=FEXCore/Source/Interface/Core/DiskCache.h
           v=$(sed -n 's/.*static constexpr uint16_t FormatVersion = \([0-9]*\);.*/\1/p' $f)
           [ -n "$v" ] && [ "$v" -lt 30000 ] || { echo "FormatVersion not found/odd: $v"; exit 1; }
