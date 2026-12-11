@@ -1,0 +1,86 @@
+# FPNT build of Valve's FEX for 32-bit (wow64) games.
+# Input: the FEX commit Valve ships (version string FEX-YYMM-N-g<hash>; short or full hash).
+# Builds libwow64fex.dll (llvm-mingw, aarch64-w64-mingw32) + the paired unix libwow64fex.so (aarch64 Linux)
+# from FEX-Emu/FEX at that commit + 0001-framepointer-nontso-ab1f.patch + DiskCache FormatVersion
+# N -> 30000+N (so FPNT code never mixes with stock cache entries). Publishes release fex-fpnt-<hash7> with
+# both files + SHA256SUMS. The Decky plugin installs only on an exact hash match.
+name: fex-fpnt
+on:
+  workflow_dispatch:
+    inputs:
+      hash: { description: 'FEX commit (Valve FEX-....-g<hash>)', required: true }
+permissions:
+  contents: write
+concurrency: { group: 'fex-fpnt-${{ inputs.hash }}', cancel-in-progress: false }
+env:
+  LLVM_MINGW: '20260922'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { path: rg556 }
+      - name: resolve hash
+        id: h
+        env: { IN: '${{ inputs.hash }}' }
+        run: |
+          case "$IN" in *[!0-9a-fA-F]*|'') echo "bad hash: $IN"; exit 1;; esac
+          git clone --filter=blob:none --no-checkout https://github.com/FEX-Emu/FEX.git fex
+          full=$(git -C fex rev-parse --verify "$IN^{commit}")
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          echo "tag=fex-fpnt-${full:0:7}" >> "$GITHUB_OUTPUT"
+      - name: skip if released
+        id: rel
+        run: |
+          if gh release view ${{ steps.h.outputs.tag }} -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=1" >> "$GITHUB_OUTPUT"; echo "release exists"; fi
+      - name: source + patch
+        if: steps.rel.outputs.exists != '1'
+        run: |
+          cd fex
+          git checkout -q ${{ steps.h.outputs.full }}
+          git submodule update --init --depth 1 --jobs 8 $(git config -f .gitmodules --get-regexp 'submodule\..*\.path' \
+            | awk '{print $2}' | grep -v -e tests-bins -e Catch2)
+          git apply --exclude=FEXCore/Source/Interface/Core/DiskCache.h ../rg556/0001-framepointer-nontso-ab1f.patch
+          f=FEXCore/Source/Interface/Core/DiskCache.h
+          v=$(sed -n 's/.*static constexpr uint16_t FormatVersion = \([0-9]*\);.*/\1/p' $f)
+          [ -n "$v" ] && [ "$v" -lt 30000 ] || { echo "FormatVersion not found/odd: $v"; exit 1; }
+          sed -i "s/FormatVersion = $v;/FormatVersion = $((30000 + v));/" $f
+          git diff --stat
+      - name: toolchains
+        if: steps.rel.outputs.exists != '1'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build g++-aarch64-linux-gnu
+          n=llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64
+          curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/$n.tar.xz | tar xJ
+          echo "$PWD/$n/bin" >> "$GITHUB_PATH"
+      - name: build dll
+        if: steps.rel.outputs.exists != '1'
+        run: |
+          cmake -S fex -B b-dll -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/fex/Data/CMake/toolchain_mingw.cmake \
+            -DMINGW_TRIPLE=aarch64-w64-mingw32 -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+            -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_LTO=OFF -DTUNE_CPU=cortex-a76
+          ninja -C b-dll wow64fex
+      - name: build unix so
+        if: steps.rel.outputs.exists != '1'
+        run: |
+          cmake -S fex/Source/Windows/UnixLib -B b-so -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++
+          ninja -C b-so wow64fex_unixlib
+      - name: release
+        if: steps.rel.outputs.exists != '1'
+        run: |
+          mkdir out
+          cp $(find b-dll -name libwow64fex.dll | head -1) out/
+          cp b-so/libwow64fex.so out/
+          file out/*
+          cd out
+          sha256sum libwow64fex.dll libwow64fex.so > SHA256SUMS
+          cat SHA256SUMS
+          gh release create ${{ steps.h.outputs.tag }} -R "$GITHUB_REPOSITORY" --title "FEX FPNT ${{ steps.h.outputs.full }}" \
+            --notes "Valve FEX ${{ steps.h.outputs.full }} + FramePointerNonTSO (tools/fex/0001-framepointer-nontso-ab1f.patch), DiskCache FormatVersion +30000. wow64 only." \
+            libwow64fex.dll libwow64fex.so SHA256SUMS
